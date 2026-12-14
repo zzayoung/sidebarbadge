@@ -1,0 +1,36 @@
+:root {
+  color-scheme: light;
+  font-family: "Segoe UI", system-ui, sans-serif;
+  color: #152b2b;
+  background: #f7f9f4;
+  line-height: 1.55;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+a { color: #134e49; text-underline-offset: .2em; }
+a:focus-visible { outline: 2px solid #276257; outline-offset: 4px; }
+.wrap { width: min(1100px, 100% - 3rem); margin-inline: auto; }
+header, footer, nav { display: flex; align-items: center; gap: 1.3rem; }
+header, footer { justify-content: space-between; padding: 1.4rem 0; }
+header { border-bottom: 1px solid #d3ded2; }
+.brand { display: inline-flex; align-items: center; gap: .6rem; font-weight: 720; text-decoration: none; }
+.hero { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(245px, .75fr); gap: clamp(2rem, 7vw, 6rem); align-items: center; padding: clamp(3rem, 8vw, 6rem) 0; }
+h1 { font-size: clamp(2.55rem, 6.15vw, 5.1rem); letter-spacing: -.062em; line-height: .99; margin: 0; }
+p { color: #3e5853; }
+.hero p { font-size: 1.16rem; margin: 1.35rem 0 1.6rem; max-width: 37ch; }
+.download { display: inline-block; padding: .8rem 1.1rem; border-radius: .5rem; background: #174a44; color: #fff; font-weight: 650; text-decoration: none; }
+.download:hover { background: #113a35; }
+figure { margin: 0; }
+.preview { display: grid; place-items: center; min-height: 236px; background: #e1eee5; border: 1px solid #cadbd0; border-radius: 1rem; }
+.preview img { width: min(70%, 220px); height: auto; border-radius: .3rem; box-shadow: 0 7px 19px #133c331e; image-rendering: auto; }
+figcaption { margin-top: .5rem; color: #46605a; font-size: .86rem; }
+.features { border-top: 1px solid #d3ded2; display: grid; grid-template-columns: repeat(3, 1fr); gap: 1.7rem; padding: 1.85rem 0; }
+h2 { font-size: 1.16rem; margin: 0; }
+.features p, .chinese p { margin: .5rem 0; }
+.chinese { padding: 1.7rem 0; border-top: 1px solid #d3ded2; }
+footer { border-top: 1px solid #d3ded2; color: #46605a; font-size: .88rem; }
+@media (max-width: 680px) {
+  .wrap { width: calc(100% - 2rem); }
+  .hero, .features { grid-template-columns: 1fr; }
+  .preview { min-height: 145px; }
+}
