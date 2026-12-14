@@ -4,7 +4,7 @@
 
 [Download for Windows x64](https://github.com/zzayoung/sidebarbadge/releases/latest) · [Project site](https://zzayoung.github.io/sidebarbadge/) · [简体中文](README.zh-CN.md)
 
-![SidebarBadge preview with a workbuddy label, version line, and down arrow](docs/badge-preview.png)
+![SidebarBadge preview with a WorkBuddy label, version line, and down arrow](docs/badge-preview.png)
 
 SidebarBadge replaces the visible label of the ChatGPT / Codex mode button with a custom badge. It follows the button as the window moves and stays visible wherever the button area remains on screen, even if another app has focus. One click opens the original mode menu.
 
@@ -14,7 +14,7 @@ SidebarBadge replaces the visible label of the ChatGPT / Codex mode button with 
 2. Show the sidebar in the Windows desktop app. The badge appears over the mode button.
 3. Use the tray icon to pause the badge, exit, or opt in to launch at Windows sign-in.
 
-The built-in design shows `workbuddy` and `5.12.3` as decorative text. Its background uses a sample from the adjacent sidebar. To use your own image, save it as `cover.png` beside the executable and restart SidebarBadge. A transparent PNG lets the sampled background show through. The [sample badge](docs/workbuddy-badge.png) is available for editing.
+The built-in design shows `WorkBuddy` and `5.12.3` as decorative text. Its background uses a sample from the adjacent sidebar. To use your own image, save it as `cover.png` beside the executable and restart SidebarBadge. A transparent PNG lets the sampled background show through. The [sample badge](docs/workbuddy-badge.png) is available for editing.
 
 ## Compatibility
 

@@ -90,7 +90,7 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
         };
         menu.Items.Add(startupItem);
         menu.Items.Add("退出", null, delegate { ExitThread(); });
-        tray = new NotifyIcon { Icon = SystemIcons.Application, Text = "workbuddy 遮罩", ContextMenuStrip = menu, Visible = true };
+        tray = new NotifyIcon { Icon = SystemIcons.Application, Text = "WorkBuddy 遮罩", ContextMenuStrip = menu, Visible = true };
 
         timer = new System.Windows.Forms.Timer { Interval = 15 };
         timer.Tick += UpdateCover;
@@ -357,7 +357,7 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
             using (var title = new Font("Segoe UI", 16f * unit, FontStyle.Bold, GraphicsUnit.Pixel))
             using (var version = new Font("Segoe UI", 11f * unit, FontStyle.Regular, GraphicsUnit.Pixel))
             {
-                graphics.DrawString("workbuddy", title, ink, 4 * unit, offsetY + unit);
+                graphics.DrawString("WorkBuddy", title, ink, 4 * unit, offsetY + unit);
                 graphics.DrawString("5.12.3", version, muted, 5 * unit, offsetY + 23 * unit);
                 graphics.DrawLines(arrow, new[] {
                     new PointF(arrowX - 3 * unit, arrowY - unit), new PointF(arrowX, arrowY + 2 * unit),

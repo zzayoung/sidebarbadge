@@ -4,7 +4,7 @@
 
 [下载 Windows x64 版](https://github.com/zzayoung/sidebarbadge/releases/latest) · [项目主页](https://zzayoung.github.io/sidebarbadge/) · [English](README.md)
 
-![侧栏贴图示例，上方是 workbuddy，下方是版本字样](docs/badge-preview.png)
+![侧栏贴图示例，上方是 WorkBuddy，下方是版本字样](docs/badge-preview.png)
 
 浮层跟随模式按钮移动。切换到其他程序后，只要 ChatGPT 左上角仍然露在屏幕上，贴图就继续显示。点一下贴图即可打开客户端原来的 ChatGPT / Codex 切换菜单。
 
@@ -14,7 +14,7 @@
 2. 打开客户端侧栏。贴图会盖住模式按钮的原始标题。
 3. 在 Windows 系统托盘里可以暂停、退出或开启登录时启动。
 
-默认样式显示 `workbuddy` 和装饰性版本字样 `5.12.3`，背景取自客户端侧栏。要换图，把自己的 PNG 命名为 `cover.png`，放在程序旁边，再重启小工具。透明 PNG 可以保留侧栏底色，也可以直接编辑[示例素材](docs/workbuddy-badge.png)。
+默认样式显示 `WorkBuddy` 和装饰性版本字样 `5.12.3`，背景取自客户端侧栏。要换图，把自己的 PNG 命名为 `cover.png`，放在程序旁边，再重启小工具。透明 PNG 可以保留侧栏底色，也可以直接编辑[示例素材](docs/workbuddy-badge.png)。
 
 ## 兼容性与源码
 
