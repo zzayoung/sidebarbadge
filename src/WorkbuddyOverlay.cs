@@ -178,7 +178,10 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
         private readonly CoverWindow captionCover;
         private IntPtr window;
         private IntPtr moveHook;
+        private IntPtr dragHook;
         private readonly WinEventCallback moveCallback;
+        private readonly System.Windows.Forms.Timer releaseTimer;
+        private bool dragLayer;
         private bool paused;
         private Rectangle buttonInWindow;
         private Rectangle captionInWindow;
@@ -208,11 +211,18 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
             this.captionCondition = captionCondition;
             this.captionCover = captionCover;
             moveCallback = WindowMoved;
+            releaseTimer = new System.Windows.Forms.Timer { Interval = 120 };
+            releaseTimer.Tick += delegate
+            {
+                ClearDragLayer();
+                Follow(paused);
+            };
         }
 
         public void Dispose()
         {
             StopFollowing();
+            releaseTimer.Dispose();
             cover.Dispose();
             if (captionCover != null)
                 captionCover.Dispose();
@@ -222,7 +232,11 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
         {
             if (moveHook != IntPtr.Zero)
                 UnhookWinEvent(moveHook);
+            if (dragHook != IntPtr.Zero)
+                UnhookWinEvent(dragHook);
             moveHook = IntPtr.Zero;
+            dragHook = IntPtr.Zero;
+            ClearDragLayer();
         }
 
         public void Apply(Position position, int scanStarted)
@@ -239,7 +253,10 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
                 lastMove = 0;
                 uint processId;
                 if (GetWindowThreadProcessId(window, out processId) != 0)
+                {
                     moveHook = SetWinEventHook(LocationChange, LocationChange, IntPtr.Zero, moveCallback, processId, 0, 0);
+                    dragHook = SetWinEventHook(MoveSizeStart, MoveSizeEnd, IntPtr.Zero, moveCallback, processId, 0, 0);
+                }
             }
             buttonInWindow = position.Badge;
             captionInWindow = position.Caption;
@@ -251,13 +268,32 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
 
         private void WindowMoved(IntPtr hook, uint eventId, IntPtr handle, int objectId, int childId, uint thread, uint time)
         {
-            if (!paused && handle == window && objectId == 0 && childId == 0)
-                Follow(false);
+            if (paused || handle != window || objectId != 0 || childId != 0)
+                return;
+            if (eventId == MoveSizeStart)
+            {
+                releaseTimer.Stop();
+                dragLayer = GetForegroundWindow() == window;
+            }
+            else if (eventId == MoveSizeEnd && dragLayer)
+            {
+                // The shell can raise the app after the final movement event.
+                releaseTimer.Start();
+            }
+            Follow(false);
+        }
+
+        private void ClearDragLayer()
+        {
+            releaseTimer.Stop();
+            dragLayer = false;
         }
 
         public void Follow(bool isPaused)
         {
             paused = isPaused;
+            if (dragLayer && (paused || GetForegroundWindow() != window))
+                ClearDragLayer();
             WindowRectangle frame;
             if (!paused && !buttonInWindow.IsEmpty && GetVisibleFrame(window, out frame))
             {
@@ -400,13 +436,13 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
                 {
                     var caption = captionInWindow;
                     caption.Offset(frame.Left, frame.Top);
-                    captionCover.Place(window, caption);
+                    captionCover.Place(window, caption, dragLayer);
                     target = captionCover.Handle;
                 }
             }
             var badge = buttonInWindow;
             badge.Offset(frame.Left, frame.Top);
-            cover.Place(target, badge);
+            cover.Place(target, badge, dragLayer);
         }
 
         private static Rectangle ToRectangle(System.Windows.Rect bounds)
@@ -569,7 +605,7 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
         base.ExitThreadCore();
     }
 
-    private const uint LocationChange = 0x800B;
+    private const uint MoveSizeStart = 0x000A, MoveSizeEnd = 0x000B, LocationChange = 0x800B;
     private delegate void WinEventCallback(IntPtr hook, uint eventId, IntPtr window, int objectId, int childId, uint thread, uint time);
 
     [DllImport("user32.dll")]
@@ -581,6 +617,9 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
 
     [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
 
     [DllImport("user32.dll")]
     private static extern bool IsWindow(IntPtr handle);
@@ -691,11 +730,23 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
             }
         }
 
-        public void Place(IntPtr target, Rectangle bounds)
+        public void Place(IntPtr target, Rectangle bounds, bool dragLayer)
         {
             var handle = Handle;
             const uint previous = 3;
-            const uint noZOrder = 0x4, noActivate = 0x10, show = 0x40, noOwnerZOrder = 0x200;
+            const uint noSize = 0x1, noMove = 0x2, noZOrder = 0x4, noActivate = 0x10, show = 0x40, noOwnerZOrder = 0x200;
+            bool topmost = (GetWindowLong(handle, -20) & 8) != 0;
+            if (dragLayer)
+            {
+                bool raise = !topmost || !IsWindowVisible(handle);
+                if (raise || lastBounds != bounds)
+                    SetWindowPos(handle, new IntPtr(-1), bounds.X, bounds.Y, bounds.Width, bounds.Height,
+                        noActivate | noOwnerZOrder | show | (raise ? 0 : noZOrder));
+                lastBounds = bounds;
+                return;
+            }
+            if (topmost)
+                SetWindowPos(handle, new IntPtr(-2), 0, 0, 0, 0, noSize | noMove | noActivate | noOwnerZOrder);
             var aboveTarget = GetWindow(target, previous);
             if (!IsWindowVisible(handle) || aboveTarget != handle)
             {
