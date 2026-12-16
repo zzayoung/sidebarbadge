@@ -8,6 +8,7 @@ using System.Drawing.Text;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Automation;
 using System.Windows.Forms;
 using Microsoft.Win32;
@@ -22,6 +23,17 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
     private readonly AppTitle[] titles;
     private readonly TaskbarCovers taskbar = new TaskbarCovers();
     private bool paused;
+    private bool scanTaskbar = true;
+    private int nextScan;
+    private int nextTaskbarScan;
+    private Task<ScanResult> pendingScan;
+
+    private sealed class ScanResult
+    {
+        public int Started;
+        public AppTitle.Position[] Titles;
+        public List<TaskbarCovers.Button> Taskbar;
+    }
 
     [STAThread]
     private static void Main(string[] args)
@@ -77,6 +89,7 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
         {
             paused = pauseItem.Checked;
             UpdateCover(null, EventArgs.Empty);
+            timer.Enabled = !paused;
         };
         menu.Items.Add(pauseItem);
         var startupItem = new ToolStripMenuItem("登录 Windows 时启动");
@@ -98,16 +111,61 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
         menu.Items.Add("退出", null, delegate { ExitThread(); });
         tray = new NotifyIcon { Icon = SystemIcons.Application, Text = "WorkBuddy 遮罩", ContextMenuStrip = menu, Visible = true };
 
-        timer = new System.Windows.Forms.Timer { Interval = 15 };
+        timer = new System.Windows.Forms.Timer { Interval = 90 };
         timer.Tick += UpdateCover;
         timer.Start();
     }
 
     private void UpdateCover(object sender, EventArgs args)
     {
+        if (pendingScan != null && pendingScan.IsCompleted)
+        {
+            var result = pendingScan.GetAwaiter().GetResult();
+            pendingScan = null;
+            if (!paused)
+            {
+                for (int i = 0; i < titles.Length; i++)
+                    titles[i].Apply(result.Titles[i], result.Started);
+                if (result.Taskbar != null)
+                    taskbar.Apply(result.Taskbar);
+            }
+        }
+
         foreach (var title in titles)
-            title.Update(paused);
-        taskbar.Update(paused);
+            title.Follow(paused);
+        if (paused)
+        {
+            taskbar.Hide();
+            scanTaskbar = true;
+            nextScan = 0;
+            return;
+        }
+
+        int now = Environment.TickCount;
+        if (pendingScan != null || !IsDue(now, nextScan))
+            return;
+
+        nextScan = unchecked(now + 240);
+        bool scanButtons = scanTaskbar || IsDue(now, nextTaskbarScan);
+        if (scanButtons)
+        {
+            scanTaskbar = false;
+            nextTaskbarScan = unchecked(now + 500);
+        }
+        pendingScan = Task.Run(() =>
+        {
+            var result = new ScanResult { Started = Environment.TickCount, Titles = new AppTitle.Position[titles.Length] };
+            for (int i = 0; i < titles.Length; i++)
+                result.Titles[i] = titles[i].Scan();
+            if (scanButtons)
+                result.Taskbar = taskbar.Scan();
+            return result;
+        });
+    }
+
+    private static bool IsDue(int now, int deadline)
+    {
+        return deadline == 0 || unchecked(now - deadline) >= 0;
     }
 
     private sealed class AppTitle
@@ -119,12 +177,26 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
         private readonly CoverWindow cover;
         private readonly CoverWindow captionCover;
         private IntPtr window;
-        private AutomationElement anchor;
-        private int nextWindowSearch;
-        private int nextButtonScan;
-        private int nextColorSample;
+        private IntPtr moveHook;
+        private readonly WinEventCallback moveCallback;
+        private bool paused;
         private Rectangle buttonInWindow;
         private Rectangle captionInWindow;
+        private Rectangle lastFrame;
+        private int lastMove;
+
+        // Accessibility lookups are confined to the background scan.
+        private IntPtr scanWindow;
+        private AutomationElement anchor;
+        private AutomationElement captionElement;
+        private int nextWindowSearch;
+
+        public sealed class Position
+        {
+            public IntPtr Window;
+            public Rectangle Badge, Caption;
+            public Color BadgeColor, CaptionColor;
+        }
 
         public AppTitle(string processName, string installPath, Condition anchorCondition, CoverWindow cover,
             Condition captionCondition = null, CoverWindow captionCover = null)
@@ -135,26 +207,81 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
             this.cover = cover;
             this.captionCondition = captionCondition;
             this.captionCover = captionCover;
+            moveCallback = WindowMoved;
         }
 
         public void Dispose()
         {
+            StopFollowing();
             cover.Dispose();
             if (captionCover != null)
                 captionCover.Dispose();
         }
 
-        public void Update(bool paused)
+        private void StopFollowing()
         {
-            if (!IsWindow(window) && (nextWindowSearch == 0 || unchecked(Environment.TickCount - nextWindowSearch) >= 0))
+            if (moveHook != IntPtr.Zero)
+                UnhookWinEvent(moveHook);
+            moveHook = IntPtr.Zero;
+        }
+
+        public void Apply(Position position, int scanStarted)
+        {
+            if (position == null)
+                return;
+            if (window == position.Window && lastMove != 0 && unchecked(scanStarted - lastMove) < 140)
+                return;
+            if (window != position.Window)
             {
-                window = IntPtr.Zero;
+                StopFollowing();
+                window = position.Window;
+                lastFrame = Rectangle.Empty;
+                lastMove = 0;
+                uint processId;
+                if (GetWindowThreadProcessId(window, out processId) != 0)
+                    moveHook = SetWinEventHook(LocationChange, LocationChange, IntPtr.Zero, moveCallback, processId, 0, 0);
+            }
+            buttonInWindow = position.Badge;
+            captionInWindow = position.Caption;
+            if (!position.BadgeColor.IsEmpty && cover.BackColor != position.BadgeColor)
+                cover.BackColor = position.BadgeColor;
+            if (!position.CaptionColor.IsEmpty && captionCover.BackColor != position.CaptionColor)
+                captionCover.BackColor = position.CaptionColor;
+        }
+
+        private void WindowMoved(IntPtr hook, uint eventId, IntPtr handle, int objectId, int childId, uint thread, uint time)
+        {
+            if (!paused && handle == window && objectId == 0 && childId == 0)
+                Follow(false);
+        }
+
+        public void Follow(bool isPaused)
+        {
+            paused = isPaused;
+            WindowRectangle frame;
+            if (!paused && !buttonInWindow.IsEmpty && GetVisibleFrame(window, out frame))
+            {
+                var bounds = Rectangle.FromLTRB(frame.Left, frame.Top, frame.Right, frame.Bottom);
+                if (lastFrame != Rectangle.Empty && bounds != lastFrame)
+                    lastMove = Environment.TickCount;
+                lastFrame = bounds;
+                PlaceTitle(frame);
+                return;
+            }
+            cover.HideCover();
+            if (captionCover != null)
+                captionCover.HideCover();
+        }
+
+        public Position Scan()
+        {
+            int now = Environment.TickCount;
+            if (!IsWindow(scanWindow) && IsDue(now, nextWindowSearch))
+            {
+                scanWindow = IntPtr.Zero;
                 anchor = null;
-                buttonInWindow = Rectangle.Empty;
-                captionInWindow = Rectangle.Empty;
-                nextButtonScan = 0;
-                nextColorSample = 0;
-                nextWindowSearch = unchecked(Environment.TickCount + 500);
+                captionElement = null;
+                nextWindowSearch = unchecked(now + 850);
                 foreach (var process in Process.GetProcessesByName(processName))
                 {
                     using (process)
@@ -162,9 +289,9 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
                         try
                         {
                             var candidate = process.MainWindowHandle;
-                            if (window == IntPtr.Zero && candidate != IntPtr.Zero &&
+                            if (scanWindow == IntPtr.Zero && candidate != IntPtr.Zero &&
                                 process.MainModule.FileName.IndexOf(installPath, StringComparison.OrdinalIgnoreCase) >= 0)
-                                window = candidate;
+                                scanWindow = candidate;
                         }
                         catch (InvalidOperationException) { }
                         catch (System.ComponentModel.Win32Exception) { }
@@ -172,111 +299,94 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
                 }
             }
 
-            int cloakFlags;
             WindowRectangle frame;
-            if (!paused && IsWindowVisible(window) && !IsIconic(window) && !IsHungAppWindow(window) &&
-                (DwmGetWindowAttribute(window, 14, out cloakFlags, sizeof(int)) != 0 || cloakFlags == 0) &&
-                GetWindowRect(window, out frame))
+            if (!GetVisibleFrame(scanWindow, out frame))
+                return IsWindow(scanWindow) ? null : new Position();
+
+            try
             {
-                if (!buttonInWindow.IsEmpty)
-                    PlaceTitle(frame);
-                if (nextButtonScan == 0 || unchecked(Environment.TickCount - nextButtonScan) >= 0)
+                if (anchor == null)
+                    anchor = AutomationElement.FromHandle(scanWindow).FindFirst(TreeScope.Descendants, anchorCondition);
+                var bounds = System.Windows.Rect.Empty;
+                if (anchor != null)
                 {
-                    nextButtonScan = unchecked(Environment.TickCount + 160);
-                    try
-                    {
-                        var bounds = System.Windows.Rect.Empty;
-                        if (anchor == null)
-                            anchor = AutomationElement.FromHandle(window).FindFirst(TreeScope.Descendants, anchorCondition);
-                        if (anchor != null)
-                        {
-                            var button = anchor.Current;
-                            if (!button.IsOffscreen && button.IsEnabled)
-                                bounds = button.BoundingRectangle;
-                        }
-
-                        bool hasAnchor = !bounds.IsEmpty && bounds.Width > 0 && bounds.Height > 0;
-                        var captionBounds = System.Windows.Rect.Empty;
-                        if (captionCondition != null)
-                        {
-                            var captions = AutomationElement.FromHandle(window).FindAll(TreeScope.Descendants, captionCondition);
-                            foreach (AutomationElement caption in captions)
-                            {
-                                var candidate = caption.Current.BoundingRectangle;
-                                if (!candidate.IsEmpty && candidate.Left >= frame.Left && candidate.Left <= frame.Left + 85 &&
-                                    candidate.Top >= frame.Top && candidate.Top <= frame.Top + 30 && !caption.Current.IsOffscreen)
-                                {
-                                    captionBounds = candidate;
-                                    break;
-                                }
-                            }
-                        }
-
-                        if (!hasAnchor)
-                        {
-                            anchor = null;
-                            bounds = System.Windows.Rect.Empty;
-                            if (!captionBounds.IsEmpty)
-                            {
-                                double height = Math.Max(28, captionBounds.Height * 1.9);
-                                bounds = new System.Windows.Rect(captionBounds.Left - 4,
-                                    Math.Max(frame.Top + 2, captionBounds.Top + (captionBounds.Height - height) / 2),
-                                    Math.Max(captionBounds.Width + 8, height * 2.68), height);
-                            }
-                        }
-
-                        if (bounds.IsEmpty)
-                        {
-                            buttonInWindow = Rectangle.Empty;
-                        }
-                        else
-                        {
-                            WindowRectangle updatedFrame;
-                            if (!GetWindowRect(window, out updatedFrame) ||
-                                frame.Left != updatedFrame.Left || frame.Top != updatedFrame.Top)
-                                return;
-                            captionInWindow = Rectangle.Empty;
-                            if (hasAnchor && !captionBounds.IsEmpty)
-                            {
-                                captionInWindow = ToRectangle(captionBounds);
-                                captionInWindow.Inflate(3, 2);
-                                captionInWindow.Offset(-frame.Left, -frame.Top);
-                            }
-                            var rectangle = ToRectangle(bounds);
-                            buttonInWindow = rectangle;
-                            buttonInWindow.Offset(-frame.Left, -frame.Top);
-                            if (nextColorSample == 0 || unchecked(Environment.TickCount - nextColorSample) >= 0)
-                            {
-                                nextColorSample = unchecked(Environment.TickCount + 350);
-                                var color = ReadSidebarColor(window, rectangle);
-                                if (!color.IsEmpty && cover.BackColor != color)
-                                    cover.BackColor = color;
-                                if (!captionInWindow.IsEmpty)
-                                {
-                                    var captionRectangle = captionInWindow;
-                                    captionRectangle.Offset(frame.Left, frame.Top);
-                                    var captionColor = ReadSidebarColor(window, captionRectangle);
-                                    if (!captionColor.IsEmpty && captionCover.BackColor != captionColor)
-                                        captionCover.BackColor = captionColor;
-                                }
-                            }
-                            PlaceTitle(frame);
-                        }
-                    }
-                    catch (ElementNotAvailableException) { anchor = null; buttonInWindow = Rectangle.Empty; }
-                    catch (COMException) { anchor = null; buttonInWindow = Rectangle.Empty; }
+                    var button = anchor.Current;
+                    if (!button.IsOffscreen && button.IsEnabled)
+                        bounds = button.BoundingRectangle;
                 }
-                if (!buttonInWindow.IsEmpty)
-                    return;
+
+                bool hasAnchor = !bounds.IsEmpty && bounds.Width > 0 && bounds.Height > 0;
+                var caption = FindCaption(frame);
+                if (!hasAnchor)
+                {
+                    anchor = null;
+                    bounds = System.Windows.Rect.Empty;
+                    if (!caption.IsEmpty)
+                    {
+                        double height = Math.Max(28, caption.Height * 1.9);
+                        bounds = new System.Windows.Rect(caption.Left - 4,
+                            Math.Max(frame.Top + 2, caption.Top + (caption.Height - height) / 2),
+                            Math.Max(caption.Width + 8, height * 2.68), height);
+                    }
+                }
+                WindowRectangle after;
+                if (!GetWindowRect(scanWindow, out after) || frame.Left != after.Left || frame.Top != after.Top ||
+                    frame.Right != after.Right || frame.Bottom != after.Bottom)
+                    return null;
+
+                var result = new Position { Window = scanWindow };
+                if (bounds.IsEmpty)
+                    return result;
+
+                result.Badge = ToRectangle(bounds);
+                result.BadgeColor = ReadSidebarColor(scanWindow, result.Badge);
+                result.Badge.Offset(-frame.Left, -frame.Top);
+                if (hasAnchor && !caption.IsEmpty)
+                {
+                    result.Caption = ToRectangle(caption);
+                    result.Caption.Inflate(3, 2);
+                    result.CaptionColor = ReadSidebarColor(scanWindow, result.Caption);
+                    result.Caption.Offset(-frame.Left, -frame.Top);
+                }
+                return result;
             }
-            else
+            catch (ElementNotAvailableException) { anchor = null; captionElement = null; }
+            catch (COMException) { anchor = null; captionElement = null; }
+            return null;
+        }
+
+        private System.Windows.Rect FindCaption(WindowRectangle frame)
+        {
+            if (captionCondition == null)
+                return System.Windows.Rect.Empty;
+            if (captionElement != null)
             {
-                buttonInWindow = Rectangle.Empty;
-                nextButtonScan = 0;
+                var current = ReadCaption(captionElement, frame);
+                if (!current.IsEmpty)
+                    return current;
+                captionElement = null;
             }
-            cover.HideCover();
-            if (captionCover != null)
-                captionCover.HideCover();
+            var captions = AutomationElement.FromHandle(scanWindow).FindAll(TreeScope.Descendants, captionCondition);
+            foreach (AutomationElement element in captions)
+            {
+                var bounds = ReadCaption(element, frame);
+                if (!bounds.IsEmpty)
+                {
+                    captionElement = element;
+                    return bounds;
+                }
+            }
+            return System.Windows.Rect.Empty;
+        }
+
+        private static System.Windows.Rect ReadCaption(AutomationElement element, WindowRectangle frame)
+        {
+            var caption = element.Current;
+            var bounds = caption.BoundingRectangle;
+            if (!caption.IsOffscreen && !bounds.IsEmpty && bounds.Left >= frame.Left && bounds.Left <= frame.Left + 85 &&
+                bounds.Top >= frame.Top && bounds.Top <= frame.Top + 30)
+                return bounds;
+            return System.Windows.Rect.Empty;
         }
 
         private void PlaceTitle(WindowRectangle frame)
@@ -306,6 +416,15 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
         }
     }
 
+    private static bool GetVisibleFrame(IntPtr window, out WindowRectangle frame)
+    {
+        frame = new WindowRectangle();
+        int cloakFlags;
+        return IsWindowVisible(window) && !IsIconic(window) && !IsHungAppWindow(window) &&
+            (DwmGetWindowAttribute(window, 14, out cloakFlags, sizeof(int)) != 0 || cloakFlags == 0) &&
+            GetWindowRect(window, out frame);
+    }
+
     private static Color ReadSidebarColor(IntPtr window, Rectangle button)
     {
         var point = new Point(button.Right + Math.Max(4, button.Height / 8), button.Top + button.Height / 2);
@@ -324,7 +443,13 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
         private readonly Dictionary<string, CoverWindow> covers = new Dictionary<string, CoverWindow>();
         private readonly Condition buttonCondition;
         private readonly CacheRequest buttonProperties = new CacheRequest();
-        private int nextScan;
+        public sealed class Button
+        {
+            public IntPtr Bar;
+            public string Letter;
+            public Rectangle Bounds;
+            public Color Color;
+        }
 
         public TaskbarCovers()
         {
@@ -340,26 +465,45 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
             buttonProperties.Add(AutomationElement.IsOffscreenProperty);
         }
 
-        public void Update(bool paused)
+        public List<Button> Scan()
         {
-            if (!paused && nextScan != 0 && unchecked(Environment.TickCount - nextScan) < 0)
-                return;
-            nextScan = unchecked(Environment.TickCount + 180);
-            var shown = new HashSet<string>();
-            if (!paused)
-            {
-                ScanBar(FindWindowEx(IntPtr.Zero, IntPtr.Zero, "Shell_TrayWnd", null), shown);
-                var bar = IntPtr.Zero;
-                while ((bar = FindWindowEx(IntPtr.Zero, bar, "Shell_SecondaryTrayWnd", null)) != IntPtr.Zero)
-                    ScanBar(bar, shown);
-            }
+            var buttons = new List<Button>();
+            ScanBar(FindWindowEx(IntPtr.Zero, IntPtr.Zero, "Shell_TrayWnd", null), buttons);
+            var bar = IntPtr.Zero;
+            while ((bar = FindWindowEx(IntPtr.Zero, bar, "Shell_SecondaryTrayWnd", null)) != IntPtr.Zero)
+                ScanBar(bar, buttons);
+            return buttons;
+        }
 
+        public void Apply(List<Button> buttons)
+        {
+            var shown = new HashSet<string>();
+            foreach (var button in buttons)
+            {
+                var key = button.Bar.ToString() + "/" + button.Letter;
+                CoverWindow cover;
+                if (!covers.TryGetValue(key, out cover))
+                {
+                    cover = new CoverWindow("SidebarBadge Taskbar " + button.Letter, false, button.Letter);
+                    covers.Add(key, cover);
+                }
+                if (cover.BackColor != button.Color)
+                    cover.BackColor = button.Color;
+                cover.PlaceTaskbar(button.Bar, button.Bounds);
+                shown.Add(key);
+            }
             foreach (var pair in covers)
                 if (!shown.Contains(pair.Key))
                     pair.Value.HideCover();
         }
 
-        private void ScanBar(IntPtr bar, HashSet<string> shown)
+        public void Hide()
+        {
+            foreach (var cover in covers.Values)
+                cover.HideCover();
+        }
+
+        private void ScanBar(IntPtr bar, List<Button> found)
         {
             if (!IsWindowVisible(bar) || IsHungAppWindow(bar))
                 return;
@@ -385,18 +529,12 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
                     if (color.IsEmpty)
                         continue;
 
-                    var letter = AppLetters[button.AutomationId];
-                    var key = bar.ToString() + "/" + letter;
-                    CoverWindow cover;
-                    if (!covers.TryGetValue(key, out cover))
-                    {
-                        cover = new CoverWindow("SidebarBadge Taskbar " + letter, false, letter);
-                        covers.Add(key, cover);
-                    }
-                    if (cover.BackColor != color)
-                        cover.BackColor = color;
-                    cover.PlaceTaskbar(bar, new Rectangle(center.X - size / 2, center.Y - size / 2, size, size));
-                    shown.Add(key);
+                    found.Add(new Button {
+                        Bar = bar,
+                        Letter = AppLetters[button.AutomationId],
+                        Bounds = new Rectangle(center.X - size / 2, center.Y - size / 2, size, size),
+                        Color = color
+                    });
                 }
             }
             catch (ElementNotAvailableException) { }
@@ -430,6 +568,19 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
         taskbar.Dispose();
         base.ExitThreadCore();
     }
+
+    private const uint LocationChange = 0x800B;
+    private delegate void WinEventCallback(IntPtr hook, uint eventId, IntPtr window, int objectId, int childId, uint thread, uint time);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetWinEventHook(uint first, uint last, IntPtr module, WinEventCallback callback,
+        uint processId, uint threadId, uint flags);
+
+    [DllImport("user32.dll")]
+    private static extern bool UnhookWinEvent(IntPtr hook);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
 
     [DllImport("user32.dll")]
     private static extern bool IsWindow(IntPtr handle);
