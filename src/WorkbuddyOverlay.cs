@@ -27,12 +27,16 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
     private int nextScan;
     private int nextTaskbarScan;
     private Task<ScanResult> pendingScan;
+    private readonly WinEventCallback desktopChanged;
+    private readonly IntPtr foregroundHook;
+    private IntPtr taskbarHook;
+    private uint taskbarProcess;
 
     private sealed class ScanResult
     {
         public int Started;
         public AppTitle.Position[] Titles;
-        public List<TaskbarCovers.Button> Taskbar;
+        public TaskbarCovers.Snapshot Taskbar;
     }
 
     [STAThread]
@@ -113,7 +117,38 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
 
         timer = new System.Windows.Forms.Timer { Interval = 90 };
         timer.Tick += UpdateCover;
+        desktopChanged = DesktopChanged;
+        foregroundHook = SetWinEventHook(ForegroundChange, ForegroundChange, IntPtr.Zero, desktopChanged, 0, 0, 0);
         timer.Start();
+    }
+
+    private void DesktopChanged(IntPtr hook, uint eventId, IntPtr window, int objectId, int childId, uint thread, uint time)
+    {
+        if (paused)
+            return;
+        if (eventId == ForegroundChange)
+        {
+            foreach (var title in titles)
+                title.Follow(false);
+        }
+        else if (window != GetDesktopWindow() && !taskbar.IsTracking(window))
+        {
+            return;
+        }
+        taskbar.Refresh();
+    }
+
+    private void WatchTaskbar()
+    {
+        uint processId;
+        GetWindowThreadProcessId(FindWindowEx(IntPtr.Zero, IntPtr.Zero, "Shell_TrayWnd", null), out processId);
+        if (processId == taskbarProcess)
+            return;
+        if (taskbarHook != IntPtr.Zero)
+            UnhookWinEvent(taskbarHook);
+        taskbarProcess = processId;
+        taskbarHook = processId == 0 ? IntPtr.Zero :
+            SetWinEventHook(ObjectReorder, ObjectReorder, IntPtr.Zero, desktopChanged, processId, 0, 0);
     }
 
     private void UpdateCover(object sender, EventArgs args)
@@ -127,7 +162,10 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
                 for (int i = 0; i < titles.Length; i++)
                     titles[i].Apply(result.Titles[i], result.Started);
                 if (result.Taskbar != null)
+                {
+                    WatchTaskbar();
                     taskbar.Apply(result.Taskbar);
+                }
             }
         }
 
@@ -178,10 +216,7 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
         private readonly CoverWindow captionCover;
         private IntPtr window;
         private IntPtr moveHook;
-        private IntPtr dragHook;
         private readonly WinEventCallback moveCallback;
-        private readonly System.Windows.Forms.Timer releaseTimer;
-        private bool dragLayer;
         private bool paused;
         private Rectangle buttonInWindow;
         private Rectangle captionInWindow;
@@ -211,18 +246,11 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
             this.captionCondition = captionCondition;
             this.captionCover = captionCover;
             moveCallback = WindowMoved;
-            releaseTimer = new System.Windows.Forms.Timer { Interval = 120 };
-            releaseTimer.Tick += delegate
-            {
-                ClearDragLayer();
-                Follow(paused);
-            };
         }
 
         public void Dispose()
         {
             StopFollowing();
-            releaseTimer.Dispose();
             cover.Dispose();
             if (captionCover != null)
                 captionCover.Dispose();
@@ -232,11 +260,7 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
         {
             if (moveHook != IntPtr.Zero)
                 UnhookWinEvent(moveHook);
-            if (dragHook != IntPtr.Zero)
-                UnhookWinEvent(dragHook);
             moveHook = IntPtr.Zero;
-            dragHook = IntPtr.Zero;
-            ClearDragLayer();
         }
 
         public void Apply(Position position, int scanStarted)
@@ -253,10 +277,7 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
                 lastMove = 0;
                 uint processId;
                 if (GetWindowThreadProcessId(window, out processId) != 0)
-                {
                     moveHook = SetWinEventHook(LocationChange, LocationChange, IntPtr.Zero, moveCallback, processId, 0, 0);
-                    dragHook = SetWinEventHook(MoveSizeStart, MoveSizeEnd, IntPtr.Zero, moveCallback, processId, 0, 0);
-                }
             }
             buttonInWindow = position.Badge;
             captionInWindow = position.Caption;
@@ -268,32 +289,13 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
 
         private void WindowMoved(IntPtr hook, uint eventId, IntPtr handle, int objectId, int childId, uint thread, uint time)
         {
-            if (paused || handle != window || objectId != 0 || childId != 0)
-                return;
-            if (eventId == MoveSizeStart)
-            {
-                releaseTimer.Stop();
-                dragLayer = GetForegroundWindow() == window;
-            }
-            else if (eventId == MoveSizeEnd && dragLayer)
-            {
-                // The shell can raise the app after the final movement event.
-                releaseTimer.Start();
-            }
-            Follow(false);
-        }
-
-        private void ClearDragLayer()
-        {
-            releaseTimer.Stop();
-            dragLayer = false;
+            if (!paused && handle == window && objectId == 0 && childId == 0)
+                Follow(false);
         }
 
         public void Follow(bool isPaused)
         {
             paused = isPaused;
-            if (dragLayer && (paused || GetForegroundWindow() != window))
-                ClearDragLayer();
             WindowRectangle frame;
             if (!paused && !buttonInWindow.IsEmpty && GetVisibleFrame(window, out frame))
             {
@@ -301,7 +303,7 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
                 if (lastFrame != Rectangle.Empty && bounds != lastFrame)
                     lastMove = Environment.TickCount;
                 lastFrame = bounds;
-                PlaceTitle(frame);
+                PlaceTitle(frame, GetForegroundWindow() == window);
                 return;
             }
             cover.HideCover();
@@ -366,7 +368,7 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
                     }
                 }
                 WindowRectangle after;
-                if (!GetWindowRect(scanWindow, out after) || frame.Left != after.Left || frame.Top != after.Top ||
+                if (!GetTitleFrame(scanWindow, out after) || frame.Left != after.Left || frame.Top != after.Top ||
                     frame.Right != after.Right || frame.Bottom != after.Bottom)
                     return null;
 
@@ -425,7 +427,7 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
             return System.Windows.Rect.Empty;
         }
 
-        private void PlaceTitle(WindowRectangle frame)
+        private void PlaceTitle(WindowRectangle frame, bool foreground)
         {
             var target = window;
             if (captionCover != null)
@@ -436,13 +438,13 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
                 {
                     var caption = captionInWindow;
                     caption.Offset(frame.Left, frame.Top);
-                    captionCover.Place(window, caption, dragLayer);
+                    captionCover.Place(window, caption, foreground);
                     target = captionCover.Handle;
                 }
             }
             var badge = buttonInWindow;
             badge.Offset(frame.Left, frame.Top);
-            cover.Place(target, badge, dragLayer);
+            cover.Place(target, badge, foreground);
         }
 
         private static Rectangle ToRectangle(System.Windows.Rect bounds)
@@ -458,7 +460,16 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
         int cloakFlags;
         return IsWindowVisible(window) && !IsIconic(window) && !IsHungAppWindow(window) &&
             (DwmGetWindowAttribute(window, 14, out cloakFlags, sizeof(int)) != 0 || cloakFlags == 0) &&
-            GetWindowRect(window, out frame);
+            GetTitleFrame(window, out frame);
+    }
+
+    private static bool GetTitleFrame(IntPtr window, out WindowRectangle frame)
+    {
+        // Use the visible edges so invisible resize borders do not move the badge on maximize or snap.
+        if (DwmGetWindowAttribute(window, 9, out frame, Marshal.SizeOf(typeof(WindowRectangle))) == 0 &&
+            frame.Right > frame.Left && frame.Bottom > frame.Top)
+            return true;
+        return GetWindowRect(window, out frame);
     }
 
     private static Color ReadSidebarColor(IntPtr window, Rectangle button)
@@ -476,45 +487,63 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
             { "Appid: com.google.gemini.windows", "G" },
             { "Appid: electron.app.Antigravity", "A" }
         };
+        private readonly Dictionary<string, Button> current = new Dictionary<string, Button>();
         private readonly Dictionary<string, CoverWindow> covers = new Dictionary<string, CoverWindow>();
         private readonly Condition buttonCondition;
         private readonly CacheRequest buttonProperties = new CacheRequest();
+
+        public sealed class Snapshot
+        {
+            public readonly List<Button> Buttons = new List<Button>();
+            public readonly HashSet<IntPtr> ReadableBars = new HashSet<IntPtr>();
+        }
+
         public sealed class Button
         {
             public IntPtr Bar;
             public string Letter;
-            public Rectangle Bounds;
+            public Rectangle Bounds, BarBounds;
+            public Point Sample;
             public Color Color;
+
+            public bool BarHasSameBounds()
+            {
+                WindowRectangle frame;
+                return GetWindowRect(Bar, out frame) &&
+                    BarBounds == Rectangle.FromLTRB(frame.Left, frame.Top, frame.Right, frame.Bottom);
+            }
+
+            public bool IsOnVisibleBar()
+            {
+                return IsWindowVisible(Bar) && BarHasSameBounds() &&
+                    GetAncestor(WindowFromPoint(new Point(Bounds.Left + Bounds.Width / 2,
+                        Bounds.Top + Bounds.Height / 2)), 2) == Bar;
+            }
         }
 
         public TaskbarCovers()
         {
-            var ids = new List<Condition>();
-            foreach (var id in AppLetters.Keys)
-                ids.Add(new PropertyCondition(AutomationElement.AutomationIdProperty, id));
-            buttonCondition = new AndCondition(
-                new PropertyCondition(AutomationElement.ClassNameProperty, "Taskbar.TaskListButtonAutomationPeer"),
-                new OrCondition(ids.ToArray()));
+            buttonCondition = new PropertyCondition(AutomationElement.ClassNameProperty, "Taskbar.TaskListButtonAutomationPeer");
             buttonProperties.AutomationElementMode = AutomationElementMode.None;
             buttonProperties.Add(AutomationElement.AutomationIdProperty);
             buttonProperties.Add(AutomationElement.BoundingRectangleProperty);
             buttonProperties.Add(AutomationElement.IsOffscreenProperty);
         }
 
-        public List<Button> Scan()
+        public Snapshot Scan()
         {
-            var buttons = new List<Button>();
-            ScanBar(FindWindowEx(IntPtr.Zero, IntPtr.Zero, "Shell_TrayWnd", null), buttons);
+            var snapshot = new Snapshot();
+            ScanBar(FindWindowEx(IntPtr.Zero, IntPtr.Zero, "Shell_TrayWnd", null), snapshot);
             var bar = IntPtr.Zero;
             while ((bar = FindWindowEx(IntPtr.Zero, bar, "Shell_SecondaryTrayWnd", null)) != IntPtr.Zero)
-                ScanBar(bar, buttons);
-            return buttons;
+                ScanBar(bar, snapshot);
+            return snapshot;
         }
 
-        public void Apply(List<Button> buttons)
+        public void Apply(Snapshot snapshot)
         {
             var shown = new HashSet<string>();
-            foreach (var button in buttons)
+            foreach (var button in snapshot.Buttons)
             {
                 var key = button.Bar.ToString() + "/" + button.Letter;
                 CoverWindow cover;
@@ -523,14 +552,56 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
                     cover = new CoverWindow("SidebarBadge Taskbar " + button.Letter, false, button.Letter);
                     covers.Add(key, cover);
                 }
+                current[key] = button;
                 if (cover.BackColor != button.Color)
                     cover.BackColor = button.Color;
-                cover.PlaceTaskbar(button.Bar, button.Bounds);
                 shown.Add(key);
             }
+
             foreach (var pair in covers)
-                if (!shown.Contains(pair.Key))
-                    pair.Value.HideCover();
+            {
+                if (shown.Contains(pair.Key))
+                    continue;
+
+                // Start can temporarily hide the entire task list from UI Automation.
+                // Keep the last geometry until Explorer exposes the list again.
+                Button cached;
+                if (current.TryGetValue(pair.Key, out cached) &&
+                    !snapshot.ReadableBars.Contains(cached.Bar) && cached.BarHasSameBounds())
+                {
+                    if (cached.IsOnVisibleBar())
+                    {
+                        var color = ReadScreenColor(cached.Sample);
+                        if (!color.IsEmpty && pair.Value.BackColor != color)
+                            pair.Value.BackColor = color;
+                    }
+                    continue;
+                }
+                current.Remove(pair.Key);
+                pair.Value.HideCover();
+            }
+            Refresh();
+        }
+
+        public void Refresh()
+        {
+            foreach (var pair in current)
+            {
+                var button = pair.Value;
+                var cover = covers[pair.Key];
+                if (button.IsOnVisibleBar())
+                    cover.PlaceTaskbar(button.Bar, button.Bounds);
+                else
+                    cover.HideCover();
+            }
+        }
+
+        public bool IsTracking(IntPtr bar)
+        {
+            foreach (var button in current.Values)
+                if (button.Bar == bar)
+                    return true;
+            return false;
         }
 
         public void Hide()
@@ -539,19 +610,26 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
                 cover.HideCover();
         }
 
-        private void ScanBar(IntPtr bar, List<Button> found)
+        private void ScanBar(IntPtr bar, Snapshot snapshot)
         {
-            if (!IsWindowVisible(bar) || IsHungAppWindow(bar))
+            WindowRectangle frame;
+            if (!IsWindowVisible(bar) || IsHungAppWindow(bar) || !GetWindowRect(bar, out frame))
                 return;
+            var barBounds = Rectangle.FromLTRB(frame.Left, frame.Top, frame.Right, frame.Bottom);
             try
             {
                 var root = AutomationElement.FromHandle(bar);
                 AutomationElementCollection buttons;
                 using (buttonProperties.Activate())
                     buttons = root.FindAll(TreeScope.Descendants, buttonCondition);
+                if (buttons.Count > 0)
+                    snapshot.ReadableBars.Add(bar);
                 foreach (AutomationElement element in buttons)
                 {
                     var button = element.Cached;
+                    string letter;
+                    if (!AppLetters.TryGetValue(button.AutomationId, out letter))
+                        continue;
                     var bounds = button.BoundingRectangle;
                     if (button.IsOffscreen || bounds.IsEmpty || bounds.Width <= 0 || bounds.Height <= 0)
                         continue;
@@ -565,10 +643,12 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
                     if (color.IsEmpty)
                         continue;
 
-                    found.Add(new Button {
+                    snapshot.Buttons.Add(new Button {
                         Bar = bar,
-                        Letter = AppLetters[button.AutomationId],
+                        Letter = letter,
                         Bounds = new Rectangle(center.X - size / 2, center.Y - size / 2, size, size),
+                        BarBounds = barBounds,
+                        Sample = sample,
                         Color = color
                     });
                 }
@@ -597,6 +677,10 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
     protected override void ExitThreadCore()
     {
         timer.Dispose();
+        if (foregroundHook != IntPtr.Zero)
+            UnhookWinEvent(foregroundHook);
+        if (taskbarHook != IntPtr.Zero)
+            UnhookWinEvent(taskbarHook);
         tray.ContextMenuStrip.Dispose();
         tray.Dispose();
         foreach (var title in titles)
@@ -605,7 +689,7 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
         base.ExitThreadCore();
     }
 
-    private const uint MoveSizeStart = 0x000A, MoveSizeEnd = 0x000B, LocationChange = 0x800B;
+    private const uint ForegroundChange = 0x0003, ObjectReorder = 0x8004, LocationChange = 0x800B;
     private delegate void WinEventCallback(IntPtr hook, uint eventId, IntPtr window, int objectId, int childId, uint thread, uint time);
 
     [DllImport("user32.dll")]
@@ -620,6 +704,9 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetDesktopWindow();
 
     [DllImport("user32.dll")]
     private static extern bool IsWindow(IntPtr handle);
@@ -644,6 +731,9 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmGetWindowAttribute(IntPtr handle, uint attribute, out int value, int size);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(IntPtr handle, uint attribute, out WindowRectangle value, int size);
 
     [DllImport("user32.dll")]
     private static extern IntPtr WindowFromPoint(Point point);
@@ -730,13 +820,13 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
             }
         }
 
-        public void Place(IntPtr target, Rectangle bounds, bool dragLayer)
+        public void Place(IntPtr target, Rectangle bounds, bool foreground)
         {
             var handle = Handle;
             const uint previous = 3;
             const uint noSize = 0x1, noMove = 0x2, noZOrder = 0x4, noActivate = 0x10, show = 0x40, noOwnerZOrder = 0x200;
             bool topmost = (GetWindowLong(handle, -20) & 8) != 0;
-            if (dragLayer)
+            if (foreground)
             {
                 bool raise = !topmost || !IsWindowVisible(handle);
                 if (raise || lastBounds != bounds)
