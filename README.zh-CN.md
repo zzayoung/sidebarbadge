@@ -12,9 +12,11 @@
 
 ## 使用方法
 
-1. 在 [GitHub Releases](https://github.com/zzayoung/sidebarbadge/releases/latest) 下载并运行 `SidebarBadge.exe`。
+1. 在 [GitHub Releases](https://github.com/zzayoung/sidebarbadge/releases/latest) 下载 Windows ZIP，解压后运行 `SidebarBadge.exe`。
 2. 打开 ChatGPT / Codex 或 Gemini。展开 ChatGPT 侧栏即可看到标题贴图，支持的任务栏按钮会自动显示文件夹。
-3. 在 Windows 系统托盘里可以暂停、退出或开启登录时启动。
+3. 点击 SidebarBadge 的任务栏图标打开设置。点 × 后，设置窗口和对应的任务栏按钮会消失，程序继续在系统托盘运行。通过托盘菜单可以重新打开设置、暂停、退出或开启登录时启动。
+
+在设置中开启「隐藏无影启动器任务栏图标」，即可自动隐藏联通云桌面（无影版）的红色启动器按钮。如果已经固定过该图标，请在 Windows 任务栏上取消固定一次。云桌面会话继续运行。关闭开关、暂停或退出 SidebarBadge 后，仍在运行的启动器按钮会恢复显示。
 
 默认样式显示 `WorkBuddy` 和装饰性版本字样 `5.12.3`，背景取自客户端侧栏。要换图，把自己的 PNG 命名为 `cover.png`，放在程序旁边，再重启小工具。透明 PNG 可以保留侧栏底色，也可以直接编辑[示例素材](docs/workbuddy-badge.png)。
 

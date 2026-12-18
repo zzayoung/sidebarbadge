@@ -9,11 +9,12 @@ $refs = foreach ($name in 'UIAutomationClient', 'UIAutomationTypes', 'WindowsBas
 }
 $compiler = Join-Path $framework 'csc.exe'
 if (!(Test-Path -LiteralPath $compiler)) { throw 'The 64-bit Windows .NET Framework compiler is required.' }
-$source = Join-Path $PSScriptRoot 'src\WorkbuddyOverlay.cs'
+$sources = Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -Filter '*.cs' -File
 $manifest = Join-Path $PSScriptRoot 'src\WorkbuddyOverlay.manifest'
+$icon = Join-Path $PSScriptRoot 'src\SidebarBadge.ico'
 $dist = Join-Path $PSScriptRoot 'dist'
 New-Item -ItemType Directory -Path $dist -Force | Out-Null
 $output = Join-Path $dist 'SidebarBadge.exe'
-& $compiler /nologo /codepage:65001 /target:winexe /platform:x64 /optimize+ /warnaserror+ "/win32manifest:$manifest" "/out:$output" /r:System.Windows.Forms.dll /r:System.Drawing.dll @refs $source
+& $compiler /nologo /codepage:65001 /target:winexe /platform:x64 /optimize+ /warnaserror+ "/win32manifest:$manifest" "/win32icon:$icon" "/out:$output" /r:System.Windows.Forms.dll /r:System.Drawing.dll @refs $sources.FullName
 if ($LASTEXITCODE -ne 0) { throw "The compiler exited with code $LASTEXITCODE." }
 Get-Item -LiteralPath $output

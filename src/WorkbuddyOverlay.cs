@@ -13,15 +13,24 @@ using System.Windows.Automation;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
+[assembly: System.Reflection.AssemblyTitle("SidebarBadge")]
+[assembly: System.Reflection.AssemblyProduct("SidebarBadge")]
+
 internal sealed class WorkbuddyOverlay : ApplicationContext
 {
     private const string StartupEntry = "WorkbuddyOverlay";
     private const string StartupKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    private const string SettingsKey = @"Software\SidebarBadge";
+    private const string HideWuyingSetting = "HideWuyingLauncher";
     private static readonly string[] Modes = { "Codex", "ChatGPT", "ChatGPT Work", "ChatGPT 工作", "Work", "工作", "Chat", "聊天" };
     private readonly NotifyIcon tray;
+    private readonly Icon icon;
+    private readonly SettingsWindow settings;
     private readonly System.Windows.Forms.Timer timer;
     private readonly AppTitle[] titles;
     private readonly TaskbarCovers taskbar = new TaskbarCovers();
+    private readonly WuyingLauncher wuying = new WuyingLauncher();
+    private bool hideWuying;
     private bool paused;
     private bool scanTaskbar = true;
     private int nextScan;
@@ -60,6 +69,7 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
                 return;
 
             Application.EnableVisualStyles();
+            SetCurrentProcessExplicitAppUserModelID("SidebarBadge.Desktop");
             Application.Run(new WorkbuddyOverlay());
         }
     }
@@ -87,8 +97,12 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
                 new CoverWindow("SidebarBadge Gemini Caption", false, solid: true))
         };
 
+        using (var key = Registry.CurrentUser.OpenSubKey(SettingsKey))
+            hideWuying = Equals(key == null ? null : key.GetValue(HideWuyingSetting), 1);
+
         var menu = new ContextMenuStrip();
-        var pauseItem = new ToolStripMenuItem("暂停遮罩") { CheckOnClick = true };
+        menu.Items.Add("打开设置", null, delegate { settings.Open(); });
+        var pauseItem = new ToolStripMenuItem("暂停全部遮罩及隐藏") { CheckOnClick = true };
         pauseItem.CheckedChanged += delegate
         {
             paused = pauseItem.Checked;
@@ -96,6 +110,18 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
             timer.Enabled = !paused;
         };
         menu.Items.Add(pauseItem);
+        var wuyingItem = new ToolStripMenuItem("隐藏无影启动器任务栏图标") { CheckOnClick = true, Checked = hideWuying };
+        wuyingItem.CheckedChanged += delegate
+        {
+            hideWuying = wuyingItem.Checked;
+            using (var key = Registry.CurrentUser.CreateSubKey(SettingsKey))
+                key.SetValue(HideWuyingSetting, hideWuying ? 1 : 0, RegistryValueKind.DWord);
+            if (!hideWuying)
+                wuying.Restore();
+            scanTaskbar = true;
+            nextScan = 0;
+        };
+        menu.Items.Add(wuyingItem);
         var startupItem = new ToolStripMenuItem("登录 Windows 时启动");
         using (var startup = Registry.CurrentUser.OpenSubKey(StartupKey))
             startupItem.Checked = String.Equals(startup == null ? null : startup.GetValue(StartupEntry) as string,
@@ -113,13 +139,17 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
         };
         menu.Items.Add(startupItem);
         menu.Items.Add("退出", null, delegate { ExitThread(); });
-        tray = new NotifyIcon { Icon = SystemIcons.Application, Text = "WorkBuddy 遮罩", ContextMenuStrip = menu, Visible = true };
+        icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+        settings = new SettingsWindow(icon, new[] { pauseItem, wuyingItem, startupItem }, ExitThread);
+        tray = new NotifyIcon { Icon = icon, Text = "SidebarBadge", ContextMenuStrip = menu, Visible = true };
+        tray.DoubleClick += delegate { settings.Open(); };
 
         timer = new System.Windows.Forms.Timer { Interval = 90 };
         timer.Tick += UpdateCover;
         desktopChanged = DesktopChanged;
         foregroundHook = SetWinEventHook(ForegroundChange, ForegroundChange, IntPtr.Zero, desktopChanged, 0, 0, 0);
         timer.Start();
+        settings.Show();
     }
 
     private void DesktopChanged(IntPtr hook, uint eventId, IntPtr window, int objectId, int childId, uint thread, uint time)
@@ -165,6 +195,8 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
                 {
                     WatchTaskbar();
                     taskbar.Apply(result.Taskbar);
+                    if (hideWuying && result.Taskbar.WuyingWindows != null)
+                        wuying.Hide(result.Taskbar.WuyingWindows);
                 }
             }
         }
@@ -174,6 +206,7 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
         if (paused)
         {
             taskbar.Hide();
+            wuying.Restore();
             scanTaskbar = true;
             nextScan = 0;
             return;
@@ -190,13 +223,14 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
             scanTaskbar = false;
             nextTaskbarScan = unchecked(now + 500);
         }
+        bool scanWuying = hideWuying;
         pendingScan = Task.Run(() =>
         {
             var result = new ScanResult { Started = Environment.TickCount, Titles = new AppTitle.Position[titles.Length] };
             for (int i = 0; i < titles.Length; i++)
                 result.Titles[i] = titles[i].Scan();
             if (scanButtons)
-                result.Taskbar = taskbar.Scan();
+                result.Taskbar = taskbar.Scan(scanWuying);
             return result;
         });
     }
@@ -496,6 +530,8 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
         {
             public readonly List<Button> Buttons = new List<Button>();
             public readonly HashSet<IntPtr> ReadableBars = new HashSet<IntPtr>();
+            public Dictionary<IntPtr, uint> WuyingWindows;
+            public bool HasWuyingButton;
         }
 
         public sealed class Button
@@ -530,13 +566,15 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
             buttonProperties.Add(AutomationElement.IsOffscreenProperty);
         }
 
-        public Snapshot Scan()
+        public Snapshot Scan(bool scanWuying)
         {
             var snapshot = new Snapshot();
             ScanBar(FindWindowEx(IntPtr.Zero, IntPtr.Zero, "Shell_TrayWnd", null), snapshot);
             var bar = IntPtr.Zero;
             while ((bar = FindWindowEx(IntPtr.Zero, bar, "Shell_SecondaryTrayWnd", null)) != IntPtr.Zero)
                 ScanBar(bar, snapshot);
+            if (scanWuying && snapshot.HasWuyingButton)
+                snapshot.WuyingWindows = WuyingLauncher.FindWindows();
             return snapshot;
         }
 
@@ -627,6 +665,8 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
                 foreach (AutomationElement element in buttons)
                 {
                     var button = element.Cached;
+                    if (String.Equals(button.AutomationId, WuyingLauncher.TaskbarId, StringComparison.OrdinalIgnoreCase))
+                        snapshot.HasWuyingButton = true;
                     string letter;
                     if (!AppLetters.TryGetValue(button.AutomationId, out letter))
                         continue;
@@ -677,12 +717,15 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
     protected override void ExitThreadCore()
     {
         timer.Dispose();
+        wuying.Restore();
         if (foregroundHook != IntPtr.Zero)
             UnhookWinEvent(foregroundHook);
         if (taskbarHook != IntPtr.Zero)
             UnhookWinEvent(taskbarHook);
         tray.ContextMenuStrip.Dispose();
         tray.Dispose();
+        settings.Dispose();
+        icon.Dispose();
         foreach (var title in titles)
             title.Dispose();
         taskbar.Dispose();
@@ -691,6 +734,9 @@ internal sealed class WorkbuddyOverlay : ApplicationContext
 
     private const uint ForegroundChange = 0x0003, ObjectReorder = 0x8004, LocationChange = 0x800B;
     private delegate void WinEventCallback(IntPtr hook, uint eventId, IntPtr window, int objectId, int childId, uint thread, uint time);
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
 
     [DllImport("user32.dll")]
     private static extern IntPtr SetWinEventHook(uint first, uint last, IntPtr module, WinEventCallback callback,

@@ -12,9 +12,11 @@ The Windows taskbar shows yellow folders with **C** for ChatGPT / Codex, **G** f
 
 ## Quick start
 
-1. Download `SidebarBadge.exe` from [Releases](https://github.com/zzayoung/sidebarbadge/releases/latest) and run it.
+1. Download the Windows ZIP from [Releases](https://github.com/zzayoung/sidebarbadge/releases/latest), extract it, and run `SidebarBadge.exe`.
 2. Open ChatGPT / Codex or Gemini. Showing the ChatGPT sidebar reveals its title badge. Supported taskbar buttons receive the folder covers automatically.
-3. Use the tray icon to pause the badge, exit, or opt in to launch at Windows sign-in.
+3. Click the SidebarBadge taskbar icon to open settings. Closing settings removes its taskbar button and keeps SidebarBadge running in the notification area. Use the tray menu to reopen settings, pause, exit, or manage startup.
+
+To automatically hide the red China Unicom Wuying Cloud Desktop launcher, turn on the Wuying option in settings. If the launcher is pinned, unpin it once using the Windows taskbar menu. SidebarBadge removes the running launcher's taskbar button and leaves the cloud desktop session running. Turning the option off, pausing, or exiting SidebarBadge brings back the running launcher's button.
 
 The built-in design shows `WorkBuddy` and `5.12.3` as decorative text. Its background uses a sample from the adjacent sidebar. To use your own image, save it as `cover.png` beside the executable and restart SidebarBadge. A transparent PNG lets the sampled background show through. The [sample badge](docs/workbuddy-badge.png) is available for editing.
 
